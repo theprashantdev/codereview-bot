@@ -1,14 +1,26 @@
 # CodeReview Bot
 
-A TypeScript GitHub App webhook receiver and background worker that analyzes pull-request diffs with an LLM (via OpenRouter) and posts advisory, commit-pinned, evidence-linked review comments.
+**Advisory, commit-pinned GitHub pull-request reviews built for reliable webhook delivery, deduplication, and crash recovery.**
 
-Built with strict runtime validation, durable single-node webhook acceptance, logical review deduplication, trusted bot-identity enforcement, pre-dispatch POST intent persistence, `uncertain` outcome reconciliation, advisory-only `COMMENT` policy, immutable revision comparison, evidence-link validation, truthful coverage reporting, `SIGKILL`-tested crash recovery, secret-redacting structured logging, a deterministic offline demo, and a reproducible evaluation harness.
+[Quick Start](#quick-start-zero-credentials-required) · [Offline Demo Output](#sample-rendered-review-generated-by-npm-run-demo-pr-101) · [Architecture](#architecture) · [CI Evidence](#verification-evidence) · [Limitations](#known-limitations)
+
+A TypeScript GitHub App webhook receiver and background worker that analyzes pull-request diffs with an LLM (via OpenRouter) and posts **advisory-only** `COMMENT` reviews grounded in visible diff lines.
+
+> **Scope note:** CodeReview Bot never blocks pull requests (`event: "COMMENT"` only). Its deterministic offline demo and evaluation harness verify pipeline reliability — they are **not** evidence of real LLM review accuracy.
 
 ## Problem Solved
 
 Naive webhook bots return `202 Accepted` and run unawaited handlers, log credentials or raw HTTP errors, trust unvalidated webhook and LLM JSON, deduplicate only by delivery ID, blindly repost after timeouts or crashes, allow LLM outputs to block PRs with `REQUEST_CHANGES`, trust unverified marker comments from any author, publish hallucinated file/line claims or LLM-invented URLs, and hide partial diff coverage.
 
-This repository addresses those failure modes with a small, maintainable architecture and documents its guarantees, evaluation methodology, and limits explicitly.
+### What This Repository Implements & Practical Use Case
+
+For maintainers and small teams evaluating automated PR feedback on a single Node.js instance, this repository replaces fire-and-forget webhook scripts with:
+
+- Signed ingress (`sha256=<64-hex>` timing-safe HMAC), size/content-type guards, and strict Zod validation.
+- Durable single-node job storage (`FileJobStore`: temp file + `fsync` + atomic rename) with delivery and logical-review deduplication.
+- Pre-dispatch POST intent persistence, trusted `BOT_LOGIN` marker verification, and `uncertain` outcome isolation instead of blind reposts.
+- Immutable commit-range diffing (`compareCommitsWithBasehead`), hunk-grounded evidence validation, app-generated blob URLs, and truthful coverage disclosure.
+- A deterministic 12-scenario offline demo, a 7-fixture reproducible evaluation harness, and `SIGKILL`-tested crash recovery.
 
 ## Architecture
 
@@ -107,6 +119,27 @@ Exercises the real Express server on `127.0.0.1`, HMAC verification, Zod validat
 11. Partial coverage disclosure (`discovered=3`, `included=1`, `binary=1`, `missingPatch=1`, `coverage=partial`)
 12. Clean control handling (`findings=0`, `coverage=full_supported_input`, explicit non-guarantee notice)
 
+### Actual Offline Demo Summary (`npm run demo`, commit `19c0726`)
+
+```text
+CodeReview Bot — Deterministic Offline Demonstration
+====================================================
+[PASS] 1. Evidence-linked advisory review: HTTP 202 -> succeeded, event=COMMENT, coverage=full_supported_input, link=src/handler.ts#L11-L12
+[PASS] 2. Duplicate delivery deduplication: HTTP 200 duplicate=true, same jobId=job_a660b75c-036d-48c3-bb01-b5811fca2644
+[PASS] 3. Invalid signature rejection: HTTP 401 rejected before JSON parsing or queueing
+[PASS] 4. Malformed event rejection: Malformed JSON -> HTTP 400; invalid schema -> HTTP 400
+[PASS] 5. Transient failure & bounded recovery: Attempt 1 hit RATE_LIMITED -> Attempt 2 succeeded
+[PASS] 6. Permanent failure: Stopped after 1 attempt: status=failed, code=UNAUTHORIZED
+[PASS] 7. Interrupted process & lease recovery: reclaimedCount=1, attempts=2, status=succeeded
+[PASS] 8. Malformed AI response: status=failed, code=INVALID_AI_RESPONSE, review posted=false
+[PASS] 9. Stale revision handling: Expected 6666666, observed 7777777 -> stale_skipped (stale_head_before_post)
+[PASS] 10. Invented file/line reference rejection: accepted=0, rejected=2 (unknown_file: 1, unseen_line: 1), coverage=partial
+[PASS] 11. Partial coverage disclosure: discovered=3, included=1, binary=1, missingPatch=1, status=partial
+[PASS] 12. Clean control handling: findings=0, coverage=full_supported_input, explicit non-guarantee notice included
+----------------------------------------------------
+Summary: 12/12 scenarios passed | reviews posted: 6 (expected 6: PR #101, #102, #104, #107, #108, #109)
+```
+
 ### Sample Rendered Review (generated by `npm run demo`, PR #101)
 
 ```markdown
@@ -127,7 +160,7 @@ Analyzed commit: `1111111`
 
 ---
 *Advisory review only — automated output does not approve or block pull requests. Reviewed by [CodeReview Bot](https://github.com/theprashantdev/codereview-bot).*
-<!-- codereview-bot:sha=1111111111111111111111111111111111111111:key=90b79d1eda6f8b04:job=job_1b1ed5c7-2f7b-4871-8e3a-122099ae8bf7 -->
+<!-- codereview-bot:sha=1111111111111111111111111111111111111111:key=90b79d1eda6f8b04:job=job_a660b75c-036d-48c3-bb01-b5811fca2644 -->
 ```
 
 ## Reproducible Evaluation Suite
@@ -223,26 +256,23 @@ docker run -p 3000:3000 --env-file .env codereview-bot
 - **GitHub API limits:** `compareCommitsWithBasehead` caps at 300 files (failing closed as `analysis_unavailable`) and omits `patch` on binary or oversized diffs. Binary detection uses extension heuristics when `patch` is absent; non-binary files lacking patches are reported under `missingPatchFiles`.
 - **Single-instance persistence:** `FileJobStore` is safe for a single Node process with persistent disk, not concurrent multi-replica horizontal scaling.
 - **Probabilistic LLM behavior & external data flow:** Prompt-injection defenses are defense-in-depth, not absolute. Live mode transmits truncated diffs to OpenRouter.
-- **Unverified environments:** Live GitHub/OpenRouter integration, live-provider evaluation (`npm run eval:live`), Docker build, and GitHub Actions cloud execution have not been executed here.
+- **Unverified live integrations:** Live GitHub App webhooks, OpenRouter calls, and live-provider evaluation (`npm run eval:live`) have not been executed in automated verification.
 - **Transitive npm deprecation warnings:** `npm ci` reports deprecation warnings from transitive tooling (`eslint@9.39.5`, `inflight@1.0.6`, `rimraf@2.7.1`, `glob@7.2.3`, `@octokit/webhooks-types@7.6.1`); `npm audit` reports `0` vulnerabilities.
 
 ## Verification Evidence
 
-Commands executed on baseline `231079a172c8e4e1d957f638d59557cb4e5ed4a1` with working tree changes applied (Node `v24.24.0`, npm `12.2.3`):
+Latest verified `main`-branch GitHub Actions run: [CI Run #52765794933](https://github.com/theprashantdev/codereview-bot/actions/runs/52765794933) (commit `19c0726`, December 30, 2026, Node `24` on `ubuntu-latest` — passed):
 
-| Command | Exit Code | Result |
-|---|---|---|
-| `npm ci --no-audit --no-fund` | `0` | Clean install from lockfile (`added 596 packages in 12s`) |
-| `npm run typecheck` | `0` | `tsc --noEmit && tsc -p tsconfig.demo.json --noEmit` passed |
-| `npm run lint` | `0` | `eslint src demo eval __tests__` passed |
-| `npm run build` | `0` | `tsc` compiled `src/` to `dist/` |
-| `npm test -- --runInBand` | `0` | 12/12 test suites, 70/70 tests passed (`8.109 s`) |
-| `npm run demo` | `0` | 12/12 offline scenarios passed; 6 advisory `COMMENT` reviews posted |
-| `npm run eval` | `0` | 7/7 offline benchmark fixtures (`matched=6 missed=0 unsupported=0 invalidRefs=0 cleanFP=0 fullCoverage=7 durationMs=20`) |
-| `npm audit --omit=dev --audit-level=moderate` | `0` | `found 0 vulnerabilities` |
-| `npm audit --audit-level=moderate` | `0` | `found 0 vulnerabilities` |
+| Check | Result |
+|---|---|
+| `npm run typecheck` / `npm run lint` / `npm run build` | Passed |
+| `npm test` | **12/12 test suites, 81/81 tests passed** |
+| `npm run demo` | **12/12 offline scenarios passed** (`6` advisory `COMMENT` reviews posted) |
+| `npm run eval` | **7/7 offline benchmark fixtures** (`matched=6 missed=0 unsupported=0 invalidRefs=0 cleanFP=0 fullCoverage=7 durationMs=4`) |
+| `npm audit --omit=dev --audit-level=high` | `0` vulnerabilities |
+| `docker build -t codereview-bot:ci .` | Passed |
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs the full verification pipeline (including `npm run demo`, `npm run eval`, and Docker image build) on Node 24 without proprietary credentials.
+The demo and evaluation outputs above were also reproduced locally on commit `19c0726` (Node `v24.24.0`; `eval durationMs=59`). GitHub Actions CI (`.github/workflows/ci.yml`) runs without proprietary credentials.
 
 ## License
 
