@@ -41,6 +41,7 @@ describe('webhook HTTP server', () => {
   })
 
   afterEach(() => {
+    jest.restoreAllMocks()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -237,5 +238,48 @@ describe('webhook HTTP server', () => {
     const res = await request(app).get('/unknown')
     expect(res.status).toBe(404)
     expect(res.body.error).toBe('Not Found')
+  })
+
+  it('returns 503 on initial persistence failure and accepts redelivery without false duplicate', async () => {
+    const { app, onJobAccepted } = buildServer()
+    const body = validPayload()
+
+    const origOpen = fs.promises.open
+    let failCount = 1
+    jest.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (failCount > 0) {
+        failCount -= 1
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      }
+      return origOpen.apply(fs.promises, args)
+    })
+
+    const failedAttempt = await request(app)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(body))
+      .set('X-GitHub-Event', 'pull_request')
+      .set('X-GitHub-Delivery', 'deliv-http-fail-1')
+      .send(body)
+
+    expect(failedAttempt.status).toBe(503)
+    expect(onJobAccepted).not.toHaveBeenCalled()
+
+    // Redelivery with same delivery ID must be accepted (202), NOT falsely deduplicated (200).
+    const retrySame = await request(app)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(body))
+      .set('X-GitHub-Event', 'pull_request')
+      .set('X-GitHub-Delivery', 'deliv-http-fail-1')
+      .send(body)
+
+    expect(retrySame.status).toBe(202)
+    expect(retrySame.body.duplicate).toBe(false)
+    expect(onJobAccepted).toHaveBeenCalledTimes(1)
+
+    const reopened = new FileJobStore({ filePath: path.join(tmpDir, 'jobs.json') })
+    await reopened.init()
+    expect((await reopened.getByDeliveryId('deliv-http-fail-1'))?.jobId).toBe(retrySame.body.jobId)
   })
 })

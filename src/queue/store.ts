@@ -221,7 +221,15 @@ export interface FileJobStoreOptions {
 }
 
 function cloneJob(job: ReviewJob): ReviewJob {
-  return { ...job }
+  return structuredClone(job)
+}
+
+function cloneState(state: PersistedState): PersistedState {
+  return structuredClone(state)
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isNonPrunableStatus(status: JobStatus): boolean {
@@ -262,6 +270,7 @@ export class FileJobStore implements JobStore {
   private readonly maxSeenDeliveries: number
   private readonly maxSeenLogicalKeys: number
   private initialized = false
+  private hadCommittedState = false
   private state: PersistedState = {
     version: 1,
     jobs: [],
@@ -304,8 +313,7 @@ export class FileJobStore implements JobStore {
         !parsed ||
         parsed.version !== 1 ||
         !Array.isArray(parsed.jobs) ||
-        !parsed.seenDeliveries ||
-        typeof parsed.seenDeliveries !== 'object'
+        !isPlainRecord(parsed.seenDeliveries)
       ) {
         throw new PermanentError('Persisted job store has invalid format', {
           code: 'PERSISTENCE_ERROR',
@@ -313,11 +321,36 @@ export class FileJobStore implements JobStore {
         })
       }
 
+      const seenDeliveries: Record<string, string> = {}
+      for (const [key, value] of Object.entries(parsed.seenDeliveries)) {
+        if (typeof value !== 'string') {
+          throw new PermanentError('Persisted job store has invalid format', {
+            code: 'PERSISTENCE_ERROR',
+            statusCode: 500,
+          })
+        }
+        seenDeliveries[key] = value
+      }
+
       const jobs = parsed.jobs.map((j) => normalizeLoadedJob(cloneJob(j)))
-      const seenLogicalKeys: Record<string, string> =
-        parsed.seenLogicalKeys && typeof parsed.seenLogicalKeys === 'object'
-          ? { ...parsed.seenLogicalKeys }
-          : {}
+      const seenLogicalKeys: Record<string, string> = {}
+      if (parsed.seenLogicalKeys !== undefined) {
+        if (!isPlainRecord(parsed.seenLogicalKeys)) {
+          throw new PermanentError('Persisted job store has invalid format', {
+            code: 'PERSISTENCE_ERROR',
+            statusCode: 500,
+          })
+        }
+        for (const [key, value] of Object.entries(parsed.seenLogicalKeys)) {
+          if (typeof value !== 'string') {
+            throw new PermanentError('Persisted job store has invalid format', {
+              code: 'PERSISTENCE_ERROR',
+              statusCode: 500,
+            })
+          }
+          seenLogicalKeys[key] = value
+        }
+      }
 
       for (const job of jobs) {
         if (!seenLogicalKeys[job.logicalKey]) {
@@ -328,14 +361,20 @@ export class FileJobStore implements JobStore {
       this.state = {
         version: 1,
         jobs,
-        seenDeliveries: { ...parsed.seenDeliveries },
+        seenDeliveries,
         seenLogicalKeys,
       }
+      this.hadCommittedState = true
     } catch (err) {
       const nodeErr = err as NodeJS.ErrnoException
-      if (nodeErr.code === 'ENOENT') {
-        this.state = { version: 1, jobs: [], seenDeliveries: {}, seenLogicalKeys: {} }
-        await this.persistInternal()
+      if (nodeErr.code === 'ENOENT' && !this.hadCommittedState) {
+        const emptyState: PersistedState = {
+          version: 1,
+          jobs: [],
+          seenDeliveries: {},
+          seenLogicalKeys: {},
+        }
+        await this.persistInternal(emptyState)
       } else if (err instanceof PermanentError) {
         throw err
       } else {
@@ -350,15 +389,33 @@ export class FileJobStore implements JobStore {
     this.initialized = true
   }
 
-  private async persistInternal(): Promise<void> {
+  private async commitMutation<T>(mutator: (draft: PersistedState) => T): Promise<T> {
+    const draft = cloneState(this.state)
+    const result = mutator(draft)
+    await this.persistInternal(draft)
+    return result
+  }
+
+  private async persistInternal(nextState: PersistedState): Promise<void> {
     const dir = path.dirname(this.filePath)
     const tmpPath = path.join(
       dir,
       `.${path.basename(this.filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
     )
-    const payload = JSON.stringify(this.state, null, 2)
+
+    let payload: string
+    try {
+      payload = JSON.stringify(nextState, null, 2)
+    } catch (err) {
+      throw new PermanentError('Failed to serialize job store state', {
+        code: 'PERSISTENCE_ERROR',
+        statusCode: 500,
+        cause: err,
+      })
+    }
 
     let handle: fs.promises.FileHandle | null = null
+    let renameAttempted = false
     try {
       handle = await fs.promises.open(tmpPath, 'w', 0o600)
       await handle.writeFile(payload, 'utf8')
@@ -366,67 +423,85 @@ export class FileJobStore implements JobStore {
       await handle.close()
       handle = null
 
+      renameAttempted = true
       await fs.promises.rename(tmpPath, this.filePath)
-
-      // Best-effort directory fsync for crash durability where supported by the OS.
-      let dirHandle: fs.promises.FileHandle | null = null
-      try {
-        dirHandle = await fs.promises.open(dir, 'r')
-        await dirHandle.sync()
-      } catch {
-        // Some filesystems do not allow fsync on directories.
-      } finally {
-        if (dirHandle) await dirHandle.close().catch(() => undefined)
-      }
     } catch (err) {
       if (handle) await handle.close().catch(() => undefined)
       await fs.promises.unlink(tmpPath).catch(() => undefined)
+      if (renameAttempted) {
+        // Rename may or may not have durably replaced the store file.
+        // Invalidate cached in-memory state so the next operation reloads from disk
+        // instead of blindly rolling back or serving speculative state.
+        this.initialized = false
+        throw new PermanentError(
+          'Ambiguous failure while replacing job store file; cached state invalidated for reload',
+          {
+            code: 'PERSISTENCE_ERROR',
+            statusCode: 500,
+            cause: err,
+          }
+        )
+      }
       throw new PermanentError('Failed to persist job store atomically', {
         code: 'PERSISTENCE_ERROR',
         statusCode: 500,
         cause: err,
       })
     }
+
+    this.state = nextState
+    this.hadCommittedState = true
+
+    // Best-effort directory fsync for crash durability where supported by the OS.
+    let dirHandle: fs.promises.FileHandle | null = null
+    try {
+      dirHandle = await fs.promises.open(dir, 'r')
+      await dirHandle.sync()
+    } catch {
+      // Some filesystems do not allow fsync on directories.
+    } finally {
+      if (dirHandle) await dirHandle.close().catch(() => undefined)
+    }
   }
 
-  private pruneIfNeeded(): void {
-    if (this.state.jobs.length > this.maxStoredJobs) {
-      const terminal = this.state.jobs
+  private pruneState(state: PersistedState): void {
+    if (state.jobs.length > this.maxStoredJobs) {
+      const terminal = state.jobs
         .filter((j) => !isNonPrunableStatus(j.status))
         .sort((a, b) => (a.finishedAt ?? a.updatedAt) - (b.finishedAt ?? b.updatedAt))
 
       const toDrop = new Set<string>()
-      let excess = this.state.jobs.length - this.maxStoredJobs
+      let excess = state.jobs.length - this.maxStoredJobs
       for (const job of terminal) {
         if (excess <= 0) break
         toDrop.add(job.jobId)
         excess -= 1
       }
       if (toDrop.size > 0) {
-        this.state.jobs = this.state.jobs.filter((j) => !toDrop.has(j.jobId))
+        state.jobs = state.jobs.filter((j) => !toDrop.has(j.jobId))
       }
     }
 
-    const deliveryKeys = Object.keys(this.state.seenDeliveries)
+    const deliveryKeys = Object.keys(state.seenDeliveries)
     if (deliveryKeys.length > this.maxSeenDeliveries) {
-      const keptJobIds = new Set(this.state.jobs.map((j) => j.jobId))
+      const keptJobIds = new Set(state.jobs.map((j) => j.jobId))
       let toRemove = deliveryKeys.length - this.maxSeenDeliveries
       for (const key of deliveryKeys) {
         if (toRemove <= 0) break
-        if (keptJobIds.has(this.state.seenDeliveries[key])) continue
-        delete this.state.seenDeliveries[key]
+        if (keptJobIds.has(state.seenDeliveries[key])) continue
+        delete state.seenDeliveries[key]
         toRemove -= 1
       }
     }
 
-    const logicalKeys = Object.keys(this.state.seenLogicalKeys)
+    const logicalKeys = Object.keys(state.seenLogicalKeys)
     if (logicalKeys.length > this.maxSeenLogicalKeys) {
-      const keptLogicalKeys = new Set(this.state.jobs.map((j) => j.logicalKey))
+      const keptLogicalKeys = new Set(state.jobs.map((j) => j.logicalKey))
       let toRemove = logicalKeys.length - this.maxSeenLogicalKeys
       for (const key of logicalKeys) {
         if (toRemove <= 0) break
         if (keptLogicalKeys.has(key)) continue
-        delete this.state.seenLogicalKeys[key]
+        delete state.seenLogicalKeys[key]
         toRemove -= 1
       }
     }
@@ -486,8 +561,9 @@ export class FileJobStore implements JobStore {
       const existingByLogicalKey = this.state.seenLogicalKeys[logicalKey]
       if (existingByLogicalKey) {
         // Record the duplicate delivery ID against the canonical job so repeats stay deduplicated.
-        this.state.seenDeliveries[input.deliveryId] = existingByLogicalKey
-        await this.persistInternal()
+        await this.commitMutation((draft) => {
+          draft.seenDeliveries[input.deliveryId] = existingByLogicalKey
+        })
 
         const existing = this.state.jobs.find((j) => j.jobId === existingByLogicalKey)
         if (existing) {
@@ -537,11 +613,12 @@ export class FileJobStore implements JobStore {
         nextRunAt: nowMs,
       }
 
-      this.state.jobs.push(job)
-      this.state.seenDeliveries[input.deliveryId] = job.jobId
-      this.state.seenLogicalKeys[logicalKey] = job.jobId
-      this.pruneIfNeeded()
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        draft.jobs.push(cloneJob(job))
+        draft.seenDeliveries[input.deliveryId] = job.jobId
+        draft.seenLogicalKeys[logicalKey] = job.jobId
+        this.pruneState(draft)
+      })
 
       return { created: true, job: cloneJob(job) }
     })
@@ -565,18 +642,19 @@ export class FileJobStore implements JobStore {
         )
         .sort((a, b) => a.nextRunAt - b.nextRunAt || a.createdAt - b.createdAt)
 
-      const job = eligible[0]
-      if (!job) return null
+      const targetJobId = eligible[0]?.jobId
+      if (!targetJobId) return null
 
-      job.status = 'processing'
-      job.workerId = workerId
-      job.attempts += 1
-      job.startedAt = nowMs
-      job.updatedAt = nowMs
-      job.leaseExpiresAt = nowMs + leaseMs
-      await this.persistInternal()
-
-      return cloneJob(job)
+      return this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === targetJobId)!
+        job.status = 'processing'
+        job.workerId = workerId
+        job.attempts += 1
+        job.startedAt = nowMs
+        job.updatedAt = nowMs
+        job.leaseExpiresAt = nowMs + leaseMs
+        return cloneJob(job)
+      })
     })
   }
 
@@ -588,13 +666,15 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
-      job.leaseExpiresAt = nowMs + leaseMs
-      job.updatedAt = nowMs
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.leaseExpiresAt = nowMs + leaseMs
+        job.updatedAt = nowMs
+      })
       return true
     })
   }
@@ -602,45 +682,47 @@ export class FileJobStore implements JobStore {
   async reclaimExpiredLeases(nowMs: number = Date.now()): Promise<ReviewJob[]> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const reclaimed: ReviewJob[] = []
-      let changed = false
+      const hasExpired = this.state.jobs.some(
+        (j) => j.status === 'processing' && (j.leaseExpiresAt ?? 0) <= nowMs
+      )
+      if (!hasExpired) {
+        return []
+      }
 
-      for (const job of this.state.jobs) {
-        if (job.status !== 'processing') continue
-        if ((job.leaseExpiresAt ?? 0) > nowMs) continue
+      return this.commitMutation((draft) => {
+        const reclaimed: ReviewJob[] = []
+        for (const job of draft.jobs) {
+          if (job.status !== 'processing') continue
+          if ((job.leaseExpiresAt ?? 0) > nowMs) continue
 
-        changed = true
-        job.workerId = undefined
-        job.leaseExpiresAt = undefined
-        job.updatedAt = nowMs
+          job.workerId = undefined
+          job.leaseExpiresAt = undefined
+          job.updatedAt = nowMs
 
-        if (job.postStatus === 'dispatching' || job.postStatus === 'uncertain') {
-          job.status = 'uncertain'
-          job.postStatus = 'uncertain'
-          job.outcome = 'post_uncertain'
-          job.reclaimedCount += 1
-          job.lastErrorCode = 'POST_OUTCOME_UNCERTAIN'
-          job.lastError =
-            'Worker lease expired after review POST intent was persisted; reconciliation required before any retry'
-        } else if (job.attempts < job.maxAttempts) {
-          job.status = 'pending'
-          job.nextRunAt = nowMs
-          job.reclaimedCount += 1
-          job.lastErrorCode = 'LEASE_EXPIRED'
-          job.lastError = 'Worker lease expired before completion; requeued for recovery'
-        } else {
-          job.status = 'failed'
-          job.finishedAt = nowMs
-          job.lastErrorCode = 'LEASE_EXPIRED'
-          job.lastError = 'Worker lease expired and max attempts were exhausted'
+          if (job.postStatus === 'dispatching' || job.postStatus === 'uncertain') {
+            job.status = 'uncertain'
+            job.postStatus = 'uncertain'
+            job.outcome = 'post_uncertain'
+            job.reclaimedCount += 1
+            job.lastErrorCode = 'POST_OUTCOME_UNCERTAIN'
+            job.lastError =
+              'Worker lease expired after review POST intent was persisted; reconciliation required before any retry'
+          } else if (job.attempts < job.maxAttempts) {
+            job.status = 'pending'
+            job.nextRunAt = nowMs
+            job.reclaimedCount += 1
+            job.lastErrorCode = 'LEASE_EXPIRED'
+            job.lastError = 'Worker lease expired before completion; requeued for recovery'
+          } else {
+            job.status = 'failed'
+            job.finishedAt = nowMs
+            job.lastErrorCode = 'LEASE_EXPIRED'
+            job.lastError = 'Worker lease expired and max attempts were exhausted'
+          }
+          reclaimed.push(cloneJob(job))
         }
-        reclaimed.push(cloneJob(job))
-      }
-
-      if (changed) {
-        await this.persistInternal()
-      }
-      return reclaimed
+        return reclaimed
+      })
     })
   }
 
@@ -660,26 +742,32 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
-      if (job.postStatus === 'dispatching' || job.postStatus === 'uncertain' || job.postStatus === 'confirmed') {
+      if (
+        current.postStatus === 'dispatching' ||
+        current.postStatus === 'uncertain' ||
+        current.postStatus === 'confirmed'
+      ) {
         return false
       }
 
-      job.postStatus = 'dispatching'
-      job.postIntentAt = nowMs
-      job.postMarker = details.postMarker
-      job.snapshotMode = details.snapshotMode
-      job.score = details.score
-      job.issuesCount = details.issuesCount
-      job.rejectedFindingsCount = details.rejectedFindingsCount
-      job.coverage = details.coverage
-      job.reviewEvent = 'COMMENT'
-      job.truncatedDiff = details.truncatedDiff
-      job.updatedAt = nowMs
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.postStatus = 'dispatching'
+        job.postIntentAt = nowMs
+        job.postMarker = details.postMarker
+        job.snapshotMode = details.snapshotMode
+        job.score = details.score
+        job.issuesCount = details.issuesCount
+        job.rejectedFindingsCount = details.rejectedFindingsCount
+        job.coverage = details.coverage ? structuredClone(details.coverage) : undefined
+        job.reviewEvent = 'COMMENT'
+        job.truncatedDiff = details.truncatedDiff
+        job.updatedAt = nowMs
+      })
       return true
     })
   }
@@ -699,20 +787,22 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
 
-      job.status = 'uncertain'
-      job.postStatus = 'uncertain'
-      job.outcome = details.outcome ?? 'post_uncertain'
-      job.lastErrorCode = details.errorCode
-      job.lastError = details.errorMessage.slice(0, 500)
-      job.workerId = undefined
-      job.leaseExpiresAt = undefined
-      job.updatedAt = nowMs
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.status = 'uncertain'
+        job.postStatus = 'uncertain'
+        job.outcome = details.outcome ?? 'post_uncertain'
+        job.lastErrorCode = details.errorCode
+        job.lastError = details.errorMessage.slice(0, 500)
+        job.workerId = undefined
+        job.leaseExpiresAt = undefined
+        job.updatedAt = nowMs
+      })
       return true
     })
   }
@@ -728,23 +818,25 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'uncertain') {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'uncertain') {
         return false
       }
 
-      job.status = 'succeeded'
-      job.postStatus = 'confirmed'
-      job.outcome = details.outcome ?? 'reconciled_posted'
-      job.remoteReviewId = details.remoteReviewId
-      job.lastReconciledAt = nowMs
-      job.lastReconciliationNote = details.note?.slice(0, 500)
-      job.lastError = undefined
-      job.lastErrorCode = undefined
-      job.finishedAt = nowMs
-      job.updatedAt = nowMs
-      this.pruneIfNeeded()
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.status = 'succeeded'
+        job.postStatus = 'confirmed'
+        job.outcome = details.outcome ?? 'reconciled_posted'
+        job.remoteReviewId = details.remoteReviewId
+        job.lastReconciledAt = nowMs
+        job.lastReconciliationNote = details.note?.slice(0, 500)
+        job.lastError = undefined
+        job.lastErrorCode = undefined
+        job.finishedAt = nowMs
+        job.updatedAt = nowMs
+        this.pruneState(draft)
+      })
       return true
     })
   }
@@ -756,15 +848,17 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'uncertain') {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'uncertain') {
         return false
       }
 
-      job.lastReconciledAt = nowMs
-      job.lastReconciliationNote = note.slice(0, 500)
-      job.updatedAt = nowMs
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.lastReconciledAt = nowMs
+        job.lastReconciliationNote = note.slice(0, 500)
+        job.updatedAt = nowMs
+      })
       return true
     })
   }
@@ -787,38 +881,40 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
 
-      job.status = 'succeeded'
-      job.outcome = details.outcome
-      if (details.outcome === 'review_posted' || details.outcome === 'already_posted') {
-        job.postStatus = 'confirmed'
-      }
-      if (details.remoteReviewId !== undefined) {
-        job.remoteReviewId = details.remoteReviewId
-      }
-      if (details.snapshotMode !== undefined) {
-        job.snapshotMode = details.snapshotMode
-      }
-      job.score = details.score
-      job.issuesCount = details.issuesCount
-      job.rejectedFindingsCount = details.rejectedFindingsCount
-      if (details.coverage !== undefined) {
-        job.coverage = details.coverage
-      }
-      job.reviewEvent = details.reviewEvent
-      job.truncatedDiff = details.truncatedDiff
-      job.workerId = undefined
-      job.leaseExpiresAt = undefined
-      job.lastError = undefined
-      job.lastErrorCode = undefined
-      job.finishedAt = nowMs
-      job.updatedAt = nowMs
-      this.pruneIfNeeded()
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.status = 'succeeded'
+        job.outcome = details.outcome
+        if (details.outcome === 'review_posted' || details.outcome === 'already_posted') {
+          job.postStatus = 'confirmed'
+        }
+        if (details.remoteReviewId !== undefined) {
+          job.remoteReviewId = details.remoteReviewId
+        }
+        if (details.snapshotMode !== undefined) {
+          job.snapshotMode = details.snapshotMode
+        }
+        job.score = details.score
+        job.issuesCount = details.issuesCount
+        job.rejectedFindingsCount = details.rejectedFindingsCount
+        if (details.coverage !== undefined) {
+          job.coverage = structuredClone(details.coverage)
+        }
+        job.reviewEvent = details.reviewEvent
+        job.truncatedDiff = details.truncatedDiff
+        job.workerId = undefined
+        job.leaseExpiresAt = undefined
+        job.lastError = undefined
+        job.lastErrorCode = undefined
+        job.finishedAt = nowMs
+        job.updatedAt = nowMs
+        this.pruneState(draft)
+      })
       return true
     })
   }
@@ -843,22 +939,24 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
 
-      job.status = 'stale_skipped'
-      job.outcome = details.outcome
-      job.observedHeadSha = details.observedHeadSha
-      job.lastError = details.reason.slice(0, 500)
-      job.lastErrorCode = undefined
-      job.workerId = undefined
-      job.leaseExpiresAt = undefined
-      job.finishedAt = nowMs
-      job.updatedAt = nowMs
-      this.pruneIfNeeded()
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.status = 'stale_skipped'
+        job.outcome = details.outcome
+        job.observedHeadSha = details.observedHeadSha
+        job.lastError = details.reason.slice(0, 500)
+        job.lastErrorCode = undefined
+        job.workerId = undefined
+        job.leaseExpiresAt = undefined
+        job.finishedAt = nowMs
+        job.updatedAt = nowMs
+        this.pruneState(draft)
+      })
       return true
     })
   }
@@ -875,22 +973,24 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
-      if (job.postStatus === 'dispatching' || job.postStatus === 'uncertain') {
+      if (current.postStatus === 'dispatching' || current.postStatus === 'uncertain') {
         return false
       }
 
-      job.status = 'pending'
-      job.nextRunAt = details.nextRunAt
-      job.lastErrorCode = details.errorCode
-      job.lastError = details.errorMessage.slice(0, 500)
-      job.workerId = undefined
-      job.leaseExpiresAt = undefined
-      job.updatedAt = nowMs
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.status = 'pending'
+        job.nextRunAt = details.nextRunAt
+        job.lastErrorCode = details.errorCode
+        job.lastError = details.errorMessage.slice(0, 500)
+        job.workerId = undefined
+        job.leaseExpiresAt = undefined
+        job.updatedAt = nowMs
+      })
       return true
     })
   }
@@ -907,23 +1007,25 @@ export class FileJobStore implements JobStore {
   ): Promise<boolean> {
     return this.withLock(async () => {
       await this.ensureInitialized()
-      const job = this.state.jobs.find((j) => j.jobId === jobId)
-      if (!job || job.status !== 'processing' || job.workerId !== workerId) {
+      const current = this.state.jobs.find((j) => j.jobId === jobId)
+      if (!current || current.status !== 'processing' || current.workerId !== workerId) {
         return false
       }
 
-      job.status = 'failed'
-      if (details.postStatus) {
-        job.postStatus = details.postStatus
-      }
-      job.lastErrorCode = details.errorCode
-      job.lastError = details.errorMessage.slice(0, 500)
-      job.workerId = undefined
-      job.leaseExpiresAt = undefined
-      job.finishedAt = nowMs
-      job.updatedAt = nowMs
-      this.pruneIfNeeded()
-      await this.persistInternal()
+      await this.commitMutation((draft) => {
+        const job = draft.jobs.find((j) => j.jobId === jobId)!
+        job.status = 'failed'
+        if (details.postStatus) {
+          job.postStatus = details.postStatus
+        }
+        job.lastErrorCode = details.errorCode
+        job.lastError = details.errorMessage.slice(0, 500)
+        job.workerId = undefined
+        job.leaseExpiresAt = undefined
+        job.finishedAt = nowMs
+        job.updatedAt = nowMs
+        this.pruneState(draft)
+      })
       return true
     })
   }

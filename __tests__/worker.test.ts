@@ -79,6 +79,7 @@ describe('ReviewWorker', () => {
   })
 
   afterEach(() => {
+    jest.restoreAllMocks()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -679,5 +680,109 @@ describe('ReviewWorker', () => {
     expect(job?.remoteReviewId).toBe(5)
     expect(analyzer.analyze).not.toHaveBeenCalled()
     expect(github.createPullRequestReview).not.toHaveBeenCalled()
+  })
+
+  it('prevents external review POST when dispatch-intent persistence fails before rename', async () => {
+    const github = makeBaseGitHub()
+    const worker = makeWorker(github, makeBaseAnalyzer())
+    const filePath = path.join(tmpDir, 'jobs.json')
+
+    await store.enqueue(
+      {
+        deliveryId: 'd-intent-pre-fail',
+        owner: 'acme',
+        repo: 'web',
+        pullNumber: 1,
+        expectedHeadSha: SHA_OLD,
+        baseSha: BASE_SHA,
+        installationId: 7,
+        action: 'opened',
+        maxAttempts: 3,
+      },
+      nowMs
+    )
+
+    const origOpen = fs.promises.open
+    let failCount = 1
+    jest.spyOn(fs.promises, 'open').mockImplementation(async (target, ...rest) => {
+      if (failCount > 0 && typeof target === 'string' && target.endsWith('.tmp')) {
+        const disk = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+          jobs: Array<{ status: string }>
+        }
+        // Fail only on markPostIntent (after claimNext already persisted status=processing).
+        if (disk.jobs[0]?.status === 'processing') {
+          failCount -= 1
+          throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+        }
+      }
+      return origOpen.call(fs.promises, target, ...rest)
+    })
+
+    await worker.processOnce()
+
+    // External review POST MUST NOT have been authorized or dispatched.
+    expect(github.createPullRequestReview).not.toHaveBeenCalled()
+    const after = await store.getByDeliveryId('d-intent-pre-fail')
+    expect(after?.postStatus).toBe('not_dispatched')
+    expect(after?.status).toBe('failed')
+    expect(after?.lastErrorCode).toBe('PERSISTENCE_ERROR')
+  })
+
+  it('prevents external review POST and transitions conservatively to uncertain on ambiguous dispatch-intent commit', async () => {
+    const github = makeBaseGitHub()
+    const worker = makeWorker(github, makeBaseAnalyzer())
+    const filePath = path.join(tmpDir, 'jobs.json')
+
+    await store.enqueue(
+      {
+        deliveryId: 'd-intent-ambig-fail',
+        owner: 'acme',
+        repo: 'web',
+        pullNumber: 2,
+        expectedHeadSha: SHA_OLD,
+        baseSha: BASE_SHA,
+        installationId: 7,
+        action: 'opened',
+        maxAttempts: 3,
+      },
+      nowMs
+    )
+
+    const origRename = fs.promises.rename
+    let failRenameOnce = true
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (oldPath, newPath) => {
+      if (failRenameOnce) {
+        const staged = JSON.parse(fs.readFileSync(String(oldPath), 'utf8')) as {
+          jobs: Array<{ postStatus: string }>
+        }
+        if (staged.jobs.some((j) => j.postStatus === 'dispatching')) {
+          failRenameOnce = false
+          // Simulate durable replacement succeeding on disk followed by an ambiguous error.
+          await origRename.call(fs.promises, oldPath, newPath)
+          throw Object.assign(new Error('EIO after rename'), { code: 'EIO' })
+        }
+      }
+      return origRename.call(fs.promises, oldPath, newPath)
+    })
+
+    await worker.processOnce()
+
+    // External review POST MUST NOT have been authorized.
+    expect(github.createPullRequestReview).not.toHaveBeenCalled()
+
+    // Because disk actually committed postStatus=dispatching, worker must transition conservatively to uncertain.
+    const after = await store.getByDeliveryId('d-intent-ambig-fail')
+    expect(after?.status).toBe('uncertain')
+    expect(after?.postStatus).toBe('uncertain')
+    expect(after?.outcome).toBe('post_uncertain')
+
+    // Subsequent worker tick must NOT re-claim or repost.
+    expect(await worker.processOnce()).toBe(false)
+    expect(github.createPullRequestReview).not.toHaveBeenCalled()
+
+    // Restarted store sees the exact same uncertain state.
+    const reopened = new FileJobStore({ filePath })
+    await reopened.init()
+    expect((await reopened.getByDeliveryId('d-intent-ambig-fail'))?.status).toBe('uncertain')
   })
 })
