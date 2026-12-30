@@ -276,4 +276,4 @@ The demo and evaluation outputs above were also reproduced locally on commit `19
 
 ## License
 
-MIT © [Prashant Raj](https://github.com/theprashantdev)
+MIT © [Prashant Kumar](https://github.com/theprashantdev)
