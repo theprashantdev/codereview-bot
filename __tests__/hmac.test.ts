@@ -31,4 +31,24 @@ describe('verifyWebhookSignature', () => {
     const body = Buffer.from('payload')
     expect(verifyWebhookSignature(body, 'not-a-real-sig', secret)).toBe(false)
   })
+
+  it('returns false for uppercase hex digest', () => {
+    const body = Buffer.from('payload')
+    const sig = makeSignature(body, secret).toUpperCase()
+    expect(verifyWebhookSignature(body, sig, secret)).toBe(false)
+  })
+
+  it('returns false for missing, non-string, or empty secret/signature', () => {
+    const body = Buffer.from('payload')
+    const sig = makeSignature(body, secret)
+    expect(verifyWebhookSignature(body, undefined, secret)).toBe(false)
+    expect(verifyWebhookSignature(body, [sig], secret)).toBe(false)
+    expect(verifyWebhookSignature(body, sig, '')).toBe(false)
+  })
+
+  it('returns false for non-Buffer payload', () => {
+    const body = Buffer.from('payload')
+    const sig = makeSignature(body, secret)
+    expect(verifyWebhookSignature('payload' as unknown as Buffer, sig, secret)).toBe(false)
+  })
 })

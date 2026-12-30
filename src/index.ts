@@ -1,177 +1,116 @@
 import 'dotenv/config'
-import express, { Request, Response } from 'express'
-import { verifyWebhookSignature } from './utils/hmac'
-import { truncateDiff } from './github/diff'
-import { analyzeCode } from './ai/analyze'
-import { postReview } from './github/reviewer'
+import path from 'path'
+import { createOpenRouterAnalyzer } from './ai/analyze'
+import { loadConfig } from './config'
 import { getInstallationOctokit } from './github/app'
+import { OctokitGitHubProvider } from './github/client'
+import { FileJobStore } from './queue/store'
+import { ReviewWorker } from './queue/worker'
+import { createApp } from './server'
+import { createLogger } from './utils/logger'
 
-const app = express()
-
-app.use(
-  express.raw({
-    type: 'application/json'
+async function main(): Promise<void> {
+  const config = loadConfig(process.env)
+  const logger = createLogger({
+    level: config.logLevel,
+    secrets: [
+      config.githubPrivateKey,
+      config.githubWebhookSecret,
+      config.openrouterApiKey,
+    ],
   })
-)
 
-const PORT = process.env.PORT || '3000'
-
-app.get('/health', (_req: Request, res: Response) => {
-  res.json({
-    status: 'ok',
-    service: 'codereview-bot'
+  const store = new FileJobStore({
+    filePath: path.join(config.dataDir, 'jobs.json'),
+    maxQueueDepth: config.limits.maxQueueDepth,
+    maxStoredJobs: config.limits.maxStoredJobs,
   })
-})
+  await store.init()
 
-app.post('/webhook', async (req: Request, res: Response) => {
-  console.log('==============================')
-  console.log('Webhook received')
-  console.log('Event:', req.headers['x-github-event'])
-  console.log('==============================')
+  const github = new OctokitGitHubProvider({
+    timeoutMs: config.limits.githubTimeoutMs,
+    maxDiffPages: config.limits.maxDiffPages,
+    maxDiffFiles: config.limits.maxDiffFiles,
+    maxReviewPages: config.limits.maxReviewPages,
+    getOctokit: (installationId) =>
+      getInstallationOctokit(installationId, {
+        appId: config.githubAppId,
+        privateKey: config.githubPrivateKey,
+        webhookSecret: config.githubWebhookSecret,
+        timeoutMs: config.limits.githubTimeoutMs,
+      }),
+  })
 
-  const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET
-  const apiKey = process.env.OPENROUTER_API_KEY
-  const model = process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini'
+  const analyzer = createOpenRouterAnalyzer({
+    apiKey: config.openrouterApiKey,
+    model: config.openrouterModel,
+    timeoutMs: config.limits.aiTimeoutMs,
+    maxTokens: config.limits.aiMaxTokens,
+    logger,
+  })
 
-  if (!webhookSecret) {
-    console.error('Missing GITHUB_WEBHOOK_SECRET')
-    return res.status(500).send('GITHUB_WEBHOOK_SECRET not configured')
-  }
+  const worker = new ReviewWorker({
+    store,
+    github,
+    analyzer,
+    limits: config.limits,
+    logger,
+    botLogin: config.botLogin,
+  })
 
-  if (!apiKey) {
-    console.error('Missing OPENROUTER_API_KEY')
-    return res.status(500).send('OPENROUTER_API_KEY not configured')
-  }
+  const app = createApp({
+    webhookSecret: config.githubWebhookSecret,
+    maxWebhookBodyBytes: config.limits.maxWebhookBodyBytes,
+    maxAttempts: config.limits.maxAttempts,
+    analysisPolicyVersion: config.analysisPolicyVersion,
+    store,
+    onJobAccepted: () => worker.wake(),
+    logger,
+  })
 
-  const signature = req.headers['x-hub-signature-256'] as string
+  await worker.start()
 
-  if (
-    !verifyWebhookSignature(
-      req.body as Buffer,
-      signature,
-      webhookSecret
-    )
-  ) {
-    console.error('Webhook signature failed')
-    return res.status(401).send('Unauthorized')
-  }
-
-  const event = req.headers['x-github-event']
-
-  if (event !== 'pull_request') {
-    console.log('Ignoring event:', event)
-    return res.sendStatus(200)
-  }
-
-  const payload = JSON.parse(
-    (req.body as Buffer).toString()
-  )
-
-  const {
-    action,
-    pull_request: pr,
-    repository,
-    installation
-  } = payload
-
-  console.log('PR action:', action)
-
-  if (!['opened', 'synchronize'].includes(action)) {
-    console.log('Ignoring action:', action)
-    return res.sendStatus(200)
-  }
-
-  res.sendStatus(202)
-
-  try {
-    const installationId = installation?.id
-
-    console.log('Installation ID:', installationId)
-
-    if (!installationId) {
-      console.error('No installation ID')
-      return
-    }
-
-    const octokit: any =
-      await getInstallationOctokit(installationId)
-
-    console.log('Octokit created')
-
-    const owner = repository.owner.login
-    const repo = repository.name
-    const pullNumber = pr.number
-
-    console.log(
-      `Fetching files for ${owner}/${repo} PR #${pullNumber}`
-    )
-
-    const filesRes = await octokit.rest.pulls.listFiles({
-      owner,
-      repo,
-      pull_number: pullNumber
+  const server = app.listen(config.port, () => {
+    logger.info('CodeReview Bot listening', {
+      port: config.port,
+      model: config.openrouterModel,
+      dataDir: config.dataDir,
     })
+  })
+  server.headersTimeout = 10_000
+  server.requestTimeout = 15_000
+  server.keepAliveTimeout = 5_000
 
-    console.log(
-      `Files fetched: ${filesRes.data.length}`
-    )
+  let shuttingDown = false
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    logger.info('Shutting down gracefully', { signal })
 
-    const diff = truncateDiff(filesRes.data as any)
-
-    if (!diff.trim()) {
-      console.log('Empty diff')
-      return
-    }
-
-    console.log('Running AI analysis')
-
-    const analysis = await analyzeCode(
-      diff,
-      apiKey,
-      model
-    )
-
-    console.log('AI analysis complete')
-
-    await postReview(
-      octokit,
-      owner,
-      repo,
-      pullNumber,
-      analysis.score,
-      analysis.summary,
-      analysis.issues
-    )
-
-    console.log('Review posted successfully')
-  } catch (err) {
-    console.error('Review failed:', err)
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+    })
+    await worker.stop(config.limits.shutdownTimeoutMs)
+    logger.info('Shutdown complete')
+    process.exit(0)
   }
-})
+
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+  process.on('SIGINT', () => void shutdown('SIGINT'))
+}
 
 if (require.main === module) {
-  const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET
-  const apiKey = process.env.OPENROUTER_API_KEY
-
-  if (!webhookSecret) {
+  main().catch((err) => {
     console.error(
-      'FATAL: GITHUB_WEBHOOK_SECRET is not set'
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: 'error',
+        message: 'Fatal startup failure',
+        error: err instanceof Error ? err.message : 'Unknown error',
+      })
     )
     process.exit(1)
-  }
-
-  if (!apiKey) {
-    console.error(
-      'FATAL: OPENROUTER_API_KEY is not set'
-    )
-    process.exit(1)
-  }
-
-  app.listen(parseInt(PORT, 10), () => {
-    console.log(
-      `CodeReview Bot running on port ${PORT}`
-    )
   })
 }
 
-export { app }
+export { createApp } from './server'

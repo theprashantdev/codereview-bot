@@ -4,13 +4,19 @@ module.exports = {
   testEnvironment: 'node',
   testMatch: ['**/__tests__/**/*.test.ts'],
   moduleFileExtensions: ['ts', 'js', 'json'],
-  globals: {
-    'ts-jest': {
-      tsconfig: {
-        strict: false,
-        esModuleInterop: true,
-        skipLibCheck: true,
-      }
-    }
-  }
+  transform: {
+    '^.+\\.tsx?$': [
+      'ts-jest',
+      {
+        diagnostics: false,
+        tsconfig: {
+          strict: true,
+          isolatedModules: true,
+          esModuleInterop: true,
+          skipLibCheck: true,
+          types: ['node', 'jest'],
+        },
+      },
+    ],
+  },
 }

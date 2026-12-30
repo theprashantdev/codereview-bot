@@ -1,43 +1,73 @@
 import { App } from '@octokit/app'
 import { Octokit } from '@octokit/rest'
+import { ConfigurationError } from '../errors'
 
-let githubApp: App | null = null
+let cachedApp: App | null = null
+let cachedAppKey = ''
 
-export function getGitHubApp(): App {
-  if (!githubApp) {
-    const appId = process.env.GITHUB_APP_ID
-    const privateKey = process.env.GITHUB_PRIVATE_KEY
-    const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET
+export function getGitHubApp(options?: {
+  appId?: string
+  privateKey?: string
+  webhookSecret?: string
+  timeoutMs?: number
+}): App {
+  const appId = options?.appId ?? process.env.GITHUB_APP_ID
+  const privateKeyRaw = options?.privateKey ?? process.env.GITHUB_PRIVATE_KEY
+  const webhookSecret = options?.webhookSecret ?? process.env.GITHUB_WEBHOOK_SECRET
+  const timeoutMs = options?.timeoutMs ?? 15_000
 
-    if (!appId || !privateKey || !webhookSecret) {
-      throw new Error(
-        'Missing required GitHub App env vars: GITHUB_APP_ID, GITHUB_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET'
-      )
-    }
+  if (!appId || !privateKeyRaw || !webhookSecret) {
+    throw new ConfigurationError(
+      'Missing required GitHub App env vars: GITHUB_APP_ID, GITHUB_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET'
+    )
+  }
 
-    githubApp = new App({
+  const cacheKey = `${appId}:${timeoutMs}`
+  if (!cachedApp || cachedAppKey !== cacheKey) {
+    cachedApp = new App({
       appId,
-      privateKey: privateKey.replace(/\\n/g, '\n'),
+      privateKey: privateKeyRaw.replace(/\\n/g, '\n'),
       webhooks: {
         secret: webhookSecret,
       },
+      Octokit: Octokit.defaults({
+        request: { timeout: timeoutMs },
+        throttle: undefined,
+      }),
     })
+    cachedAppKey = cacheKey
   }
 
-  return githubApp
+  return cachedApp
 }
 
 export async function getInstallationOctokit(
-  installationId: number
-): Promise<any> {
-  const app = getGitHubApp()
+  installationId: number,
+  options?: {
+    appId?: string
+    privateKey?: string
+    webhookSecret?: string
+    timeoutMs?: number
+  }
+): Promise<Octokit> {
+  const timeoutMs = options?.timeoutMs ?? 15_000
+  const app = getGitHubApp(options)
 
-  const installationAuthentication = await app.octokit.auth({
+  const auth = (await app.octokit.auth({
     type: 'installation',
     installationId,
-  }) as any
+  })) as { token: string }
 
   return new Octokit({
-    auth: installationAuthentication.token,
+    auth: auth.token,
+    request: {
+      timeout: timeoutMs,
+      retries: 0,
+    },
   })
+}
+
+export function resetGitHubAppCache(): void {
+  cachedApp = null
+  cachedAppKey = ''
 }

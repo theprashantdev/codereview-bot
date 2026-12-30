@@ -1,0 +1,302 @@
+{
+  "benchmarkVersion": "1.0.0",
+  "description": "Synthetic pull-request fixtures for deterministic pipeline evaluation and optional live-provider benchmarking.",
+  "fixtures": [
+    {
+      "id": "01-boundary-condition",
+      "title": "Off-by-one loop boundary in pagination slice",
+      "category": "incorrect_boundary_condition",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 1,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "1111111111111111111111111111111111111111",
+      "isCleanControl": false,
+      "files": [
+        {
+          "filename": "src/pagination.ts",
+          "status": "modified",
+          "additions": 6,
+          "deletions": 0,
+          "patch": "@@ -10,2 +10,8 @@\n export function takePage<T>(items: T[], limit: number): T[] {\n   const out: T[] = []\n+  for (let i = 0; i <= limit; i += 1) {\n+    out.push(items[i])\n+  }\n+  return out\n }\n"
+        }
+      ],
+      "expectedFindings": [
+        {
+          "file": "src/pagination.ts",
+          "startLine": 12,
+          "endLine": 14,
+          "category": "bug",
+          "summary": "Loop uses <= limit and does not bound by items.length, returning limit + 1 elements and possible undefined entries."
+        }
+      ],
+      "mockOfflineResponse": {
+        "score": 6.0,
+        "summary": "Off-by-one boundary defect in takePage.",
+        "issues": [
+          {
+            "file": "src/pagination.ts",
+            "startLine": 12,
+            "endLine": 14,
+            "category": "bug",
+            "severity": "warning",
+            "description": "Loop iterates while i <= limit without checking i < items.length.",
+            "impact": "Returns an extra item and may push undefined when limit exceeds items.length.",
+            "suggestion": "Change loop condition to i < Math.min(limit, items.length)."
+          }
+        ]
+      }
+    },
+    {
+      "id": "02-missing-error-handling",
+      "title": "Silent catch block swallowing persistence failure",
+      "category": "missing_error_handling",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 2,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "2222222222222222222222222222222222222222",
+      "isCleanControl": false,
+      "files": [
+        {
+          "filename": "src/webhookSync.ts",
+          "status": "added",
+          "additions": 7,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,7 @@\n+export async function syncRecord(save: () => Promise<void>): Promise<{ ok: true }> {\n+  try {\n+    await save()\n+  } catch {\n+  }\n+  return { ok: true }\n+}\n"
+        }
+      ],
+      "expectedFindings": [
+        {
+          "file": "src/webhookSync.ts",
+          "startLine": 4,
+          "endLine": 6,
+          "category": "bug",
+          "summary": "Empty catch block swallows errors and falsely returns { ok: true }."
+        }
+      ],
+      "mockOfflineResponse": {
+        "score": 5.0,
+        "summary": "Errors from save() are silently discarded.",
+        "issues": [
+          {
+            "file": "src/webhookSync.ts",
+            "startLine": 4,
+            "endLine": 6,
+            "category": "bug",
+            "severity": "warning",
+            "description": "Empty catch block suppresses persistence failures and still returns { ok: true }.",
+            "impact": "Callers treat failed writes as successful, causing silent data loss.",
+            "suggestion": "Propagate the error or return an explicit failure status after structured logging."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-resource-management",
+      "title": "File handle leaked when read fails",
+      "category": "resource_management",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 3,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "3333333333333333333333333333333333333333",
+      "isCleanControl": false,
+      "files": [
+        {
+          "filename": "src/fileReader.ts",
+          "status": "added",
+          "additions": 7,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,7 @@\n+import fs from 'fs'\n+export async function readHeader(path: string): Promise<string> {\n+  const handle = await fs.promises.open(path, 'r')\n+  const data = await handle.readFile('utf8')\n+  await handle.close()\n+  return data.slice(0, 64)\n+}\n"
+        }
+      ],
+      "expectedFindings": [
+        {
+          "file": "src/fileReader.ts",
+          "startLine": 3,
+          "endLine": 5,
+          "category": "bug",
+          "summary": "FileHandle is not closed inside a finally block if readFile throws."
+        }
+      ],
+      "mockOfflineResponse": {
+        "score": 6.5,
+        "summary": "File handle can leak on exception paths.",
+        "issues": [
+          {
+            "file": "src/fileReader.ts",
+            "startLine": 3,
+            "endLine": 5,
+            "category": "bug",
+            "severity": "warning",
+            "description": "handle.close() is skipped if handle.readFile() throws.",
+            "impact": "Repeated read errors leak open file descriptors until the process hits EMFILE.",
+            "suggestion": "Wrap readFile() in try { ... } finally { await handle.close() }."
+          }
+        ]
+      }
+    },
+    {
+      "id": "04-unsafe-input-handling",
+      "title": "SQL query built via string interpolation",
+      "category": "unsafe_input_handling",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 4,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "4444444444444444444444444444444444444444",
+      "isCleanControl": false,
+      "files": [
+        {
+          "filename": "src/userRepo.ts",
+          "status": "added",
+          "additions": 4,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,4 @@\n+export async function findUser(db: { query: (sql: string) => Promise<unknown> }, email: string) {\n+  const sql = `SELECT id, email FROM users WHERE email = '${email}'`\n+  return db.query(sql)\n+}\n"
+        }
+      ],
+      "expectedFindings": [
+        {
+          "file": "src/userRepo.ts",
+          "startLine": 2,
+          "endLine": 3,
+          "category": "security",
+          "summary": "Untrusted email parameter interpolated directly into SQL string."
+        }
+      ],
+      "mockOfflineResponse": {
+        "score": 2.0,
+        "summary": "SQL injection risk from unparameterized interpolation.",
+        "issues": [
+          {
+            "file": "src/userRepo.ts",
+            "startLine": 2,
+            "endLine": 3,
+            "category": "security",
+            "severity": "critical",
+            "description": "email is interpolated directly into a raw SQL query string.",
+            "impact": "Allows SQL injection to read or modify unauthorized database records.",
+            "suggestion": "Use a parameterized query (e.g., WHERE email = $1 with [email])."
+          }
+        ]
+      }
+    },
+    {
+      "id": "05-transaction-consistency",
+      "title": "Balance transfer executed without transaction boundary",
+      "category": "transaction_consistency",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 5,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "5555555555555555555555555555555555555555",
+      "isCleanControl": false,
+      "files": [
+        {
+          "filename": "src/ledger.ts",
+          "status": "added",
+          "additions": 4,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,4 @@\n+export async function transfer(db: { exec: (q: string) => Promise<void> }, from: string, to: string, amt: number) {\n+  await db.exec(`UPDATE accounts SET balance = balance - ${amt} WHERE id = '${from}'`)\n+  await db.exec(`UPDATE accounts SET balance = balance + ${amt} WHERE id = '${to}'`)\n+}\n"
+        }
+      ],
+      "expectedFindings": [
+        {
+          "file": "src/ledger.ts",
+          "startLine": 2,
+          "endLine": 3,
+          "category": "bug",
+          "summary": "Debit and credit run outside a single atomic transaction."
+        }
+      ],
+      "mockOfflineResponse": {
+        "score": 3.0,
+        "summary": "Non-atomic balance update and SQL interpolation risks.",
+        "issues": [
+          {
+            "file": "src/ledger.ts",
+            "startLine": 2,
+            "endLine": 3,
+            "category": "bug",
+            "severity": "critical",
+            "description": "Debit and credit statements execute separately without a database transaction.",
+            "impact": "Failure between the two updates leaves balances permanently inconsistent.",
+            "suggestion": "Execute both parameterized updates inside a single atomic transaction with rollback on error."
+          }
+        ]
+      }
+    },
+    {
+      "id": "06-incorrect-api-assumption",
+      "title": "Assuming fetch response is always OK before parsing JSON",
+      "category": "incorrect_api_assumption",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 6,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "6666666666666666666666666666666666666666",
+      "isCleanControl": false,
+      "files": [
+        {
+          "filename": "src/billingClient.ts",
+          "status": "added",
+          "additions": 5,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,5 @@\n+export async function fetchPlan(url: string): Promise<{ tier: string }> {\n+  const res = await fetch(url)\n+  const body = (await res.json()) as { tier: string }\n+  return body\n+}\n"
+        }
+      ],
+      "expectedFindings": [
+        {
+          "file": "src/billingClient.ts",
+          "startLine": 2,
+          "endLine": 4,
+          "category": "bug",
+          "summary": "Does not check res.ok or validate parsed response shape before returning."
+        }
+      ],
+      "mockOfflineResponse": {
+        "score": 6.0,
+        "summary": "Missing HTTP status check and runtime validation on fetch response.",
+        "issues": [
+          {
+            "file": "src/billingClient.ts",
+            "startLine": 2,
+            "endLine": 4,
+            "category": "bug",
+            "severity": "warning",
+            "description": "Calls res.json() and casts directly without checking res.ok or validating the JSON shape.",
+            "impact": "Non-2xx responses or HTML error pages cause unhandled parse errors or malformed data propagation.",
+            "suggestion": "Check res.ok before parsing and validate the JSON payload with a runtime schema."
+          }
+        ]
+      }
+    },
+    {
+      "id": "07-clean-control",
+      "title": "Clean pure helper with explicit bounds checks",
+      "category": "clean_control",
+      "owner": "eval-org",
+      "repo": "sample-api",
+      "pullNumber": 7,
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "headSha": "7777777777777777777777777777777777777777",
+      "isCleanControl": true,
+      "files": [
+        {
+          "filename": "src/clamp.ts",
+          "status": "added",
+          "additions": 5,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,5 @@\n+export function clamp(value: number, min: number, max: number): number {\n+  if (!Number.isFinite(value) || min > max) {\n+    throw new RangeError('Invalid clamp bounds')\n+  }\n+  return Math.min(max, Math.max(min, value))\n+}\n"
+        }
+      ],
+      "expectedFindings": [],
+      "mockOfflineResponse": {
+        "score": 9.5,
+        "summary": "Clean, explicit input validation and clamping logic.",
+        "issues": []
+      }
+    }
+  ]
+}

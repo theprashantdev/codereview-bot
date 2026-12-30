@@ -1,5 +1,8 @@
 node_modules/
 dist/
+dist-demo/
+data/
 .env
 private-key.pem
+*.pem
 *.log
